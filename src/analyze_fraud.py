@@ -9,6 +9,8 @@ from risk_rules import label_risk, score_transaction
 
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+RISK_ORDER = ["high", "medium", "low"]
+FLAGGED_LABELS = ["high", "medium"]  # labels that send a transaction for review
 
 
 def load_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -28,29 +30,56 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
 
 
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
+    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
+    known_fraud["fraud_amount_usd"] = known_fraud["amount_usd"] * known_fraud["is_chargeback"]
+
     summary = (
-        scored.groupby("risk_label", as_index=False)
+        known_fraud.groupby("risk_label")
         .agg(
             transactions=("transaction_id", "count"),
             total_amount_usd=("amount_usd", "sum"),
             avg_amount_usd=("amount_usd", "mean"),
+            chargebacks=("is_chargeback", "sum"),
+            fraud_amount_usd=("fraud_amount_usd", "sum"),
         )
-        .sort_values("risk_label")
+        # Always show every risk level, riskiest first, even when a level is empty.
+        .reindex(pd.Index(RISK_ORDER, name="risk_label"))
+        .reset_index()
+        .fillna(0)
     )
+    summary["transactions"] = summary["transactions"].astype(int)
+    summary["chargebacks"] = summary["chargebacks"].astype(int)
+    summary["chargeback_rate"] = (summary["chargebacks"] / summary["transactions"]).fillna(0)
+    return summary[
+        [
+            "risk_label",
+            "transactions",
+            "total_amount_usd",
+            "avg_amount_usd",
+            "chargebacks",
+            "chargeback_rate",
+            "fraud_amount_usd",
+        ]
+    ]
 
-    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
-    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
 
-    fraud_by_label = (
-        known_fraud.groupby("risk_label", as_index=False)
-        .agg(
-            chargebacks=("is_chargeback", "sum")
-        )
-    )
+def summarize_detection(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> dict:
+    """Headline numbers: fraud dollars caught and legitimate transactions flagged."""
+    is_fraud = scored["transaction_id"].isin(chargebacks["transaction_id"])
+    is_flagged = scored["risk_label"].isin(FLAGGED_LABELS)
 
-    summary = summary.merge(fraud_by_label, on="risk_label", how="left")
-    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"]
-    return summary
+    fraud_amount_total = scored.loc[is_fraud, "amount_usd"].sum()
+    fraud_amount_caught = scored.loc[is_fraud & is_flagged, "amount_usd"].sum()
+    fraud_amount_caught_pct = fraud_amount_caught / fraud_amount_total if fraud_amount_total else 0.0
+
+    return {
+        "fraud_amount_caught_usd": fraud_amount_caught,
+        "fraud_amount_total_usd": fraud_amount_total,
+        "fraud_amount_caught_pct": fraud_amount_caught_pct,
+        "false_alarms": int((~is_fraud & is_flagged).sum()),
+        "legitimate_transactions": int((~is_fraud).sum()),
+    }
 
 
 def main() -> None:
@@ -79,6 +108,18 @@ def main() -> None:
 
     print("\nRisk summary\n")
     print(summarize_results(scored, chargebacks).to_string(index=False))
+
+    detection = summarize_detection(scored, chargebacks)
+    print("\nDetection summary\n")
+    print(
+        f"Fraud dollars caught (medium + high): "
+        f"${detection['fraud_amount_caught_usd']:,.2f} of ${detection['fraud_amount_total_usd']:,.2f} "
+        f"({detection['fraud_amount_caught_pct']:.1%})"
+    )
+    print(
+        f"False alarms (legitimate transactions flagged medium + high): "
+        f"{detection['false_alarms']} of {detection['legitimate_transactions']}"
+    )
 
 
 if __name__ == "__main__":
